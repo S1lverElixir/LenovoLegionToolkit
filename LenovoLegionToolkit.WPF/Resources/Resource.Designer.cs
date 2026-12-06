@@ -2773,6 +2773,15 @@ namespace LenovoLegionToolkit.WPF.Resources {
         }
         
         /// <summary>
+        ///   Looks up a localized string similar to Processes (System).
+        /// </summary>
+        public static string DiscreteGPUControl_SystemProcesses {
+            get {
+                return ResourceManager.GetString("DiscreteGPUControl_SystemProcesses", resourceCulture);
+            }
+        }
+        
+        /// <summary>
         ///   Looks up a localized string similar to The discrete GPU did not accept the selected performance state..
         /// </summary>
         public static string DiscreteGPUControl_PStateApplyFailedMessage {
@@ -4146,6 +4155,15 @@ namespace LenovoLegionToolkit.WPF.Resources {
             get {
                 return ResourceManager.GetString("GodModeSettingsWindow_GPU_TotalProcessingPowerTargetOnAcOffsetFromBaselineControl" +
                         "_Info", resourceCulture);
+            }
+        }
+
+        /// <summary>
+        ///   Looks up a localized string similar to The preset was saved. The GPU power target could not be applied. You can try again when the discrete GPU is active..
+        /// </summary>
+        public static string GodModeSettingsWindow_GpuPowerTargetNotApplied {
+            get {
+                return ResourceManager.GetString("GodModeSettingsWindow_GpuPowerTargetNotApplied", resourceCulture);
             }
         }
         
