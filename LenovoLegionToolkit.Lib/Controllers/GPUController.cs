@@ -100,7 +100,20 @@ public class GPUController
             return Task.CompletedTask;
         }
 
-        _ = Task.Run(() => RefreshLoopAsync(startupDelay, source, token));
+        // Do not flow the automation step context into the long-lived refresh
+        // loop. Events raised by the loop are independent of the step that
+        // happened to start it.
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            _ = Task.Run(() => RefreshLoopAsync(startupDelay, source, token));
+        }
+        else
+        {
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = Task.Run(() => RefreshLoopAsync(startupDelay, source, token));
+            }
+        }
 
         return Task.CompletedTask;
     }
