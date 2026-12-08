@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Threading;
 using System.Threading.Tasks;
 using LenovoLegionToolkit.Lib.Controllers;
 using LenovoLegionToolkit.Lib.System.Management;
@@ -17,7 +18,7 @@ public class ThermalModeListener(
     }
 
     private readonly ThreadSafeCounter _suppressCounter = new();
-    private PowerModeState? _lastPublishedState;
+    private int _lastPowerModeState = -1;
 
     protected override ThermalModeState GetValue(int value)
     {
@@ -37,16 +38,13 @@ public class ThermalModeListener(
 
     protected override async Task OnChangedAsync(ThermalModeState state)
     {
-        if (!_suppressCounter.Decrement())
-        {
-            Log.Instance.Trace($"Suppressed.");
-            return;
-        }
-
         Log.Instance.Trace($"ThermalModeListener.OnChangedAsync: state={state}");
 
         if (state == ThermalModeState.Unknown)
+        {
+            _suppressCounter.Decrement();
             return;
+        }
 
         var powerModeState = state switch
         {
@@ -60,6 +58,15 @@ public class ThermalModeListener(
 
         Log.Instance.Trace($"ThermalModeListener mapping: ThermalMode={state} -> PowerMode={powerModeState}");
 
+        if (!_suppressCounter.Decrement())
+        {
+            Log.Instance.Trace($"Suppressed.");
+            // Remember what the EC switched to anyway: otherwise the next real
+            // event that lands on the previously announced mode is dropped.
+            Interlocked.Exchange(ref _lastPowerModeState, (int)powerModeState);
+            return;
+        }
+
         await windowsPowerModeController.SetPowerModeAsync(powerModeState, skipThrottle: true).ConfigureAwait(false);
         await windowsPowerPlanController.SetPowerPlanAsync(powerModeState, skipThrottle: true).ConfigureAwait(false);
 
@@ -67,11 +74,9 @@ public class ThermalModeListener(
         // PowerModeListener does not run (it publishes on its own), and only
         // when the mode actually changed: the EC can re-emit the current mode.
         var mi = await Compatibility.GetMachineInformationAsync().ConfigureAwait(false);
-        if (!Compatibility.IsLegion(mi.LegionSeries) && _lastPublishedState != powerModeState)
-        {
-            _lastPublishedState = powerModeState;
+        if (!Compatibility.IsLegion(mi.LegionSeries)
+            && Interlocked.Exchange(ref _lastPowerModeState, (int)powerModeState) != (int)powerModeState)
             PowerModeNotificationPublisher.Publish(powerModeState);
-        }
     }
 
     public void SuppressNext()
