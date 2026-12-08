@@ -17,6 +17,7 @@ public class ThermalModeListener(
     }
 
     private readonly ThreadSafeCounter _suppressCounter = new();
+    private PowerModeState? _lastPublishedState;
 
     protected override ThermalModeState GetValue(int value)
     {
@@ -62,11 +63,15 @@ public class ThermalModeListener(
         await windowsPowerModeController.SetPowerModeAsync(powerModeState, skipThrottle: true).ConfigureAwait(false);
         await windowsPowerPlanController.SetPowerPlanAsync(powerModeState, skipThrottle: true).ConfigureAwait(false);
 
-        // Publish only after the mode was applied, and only where
-        // PowerModeListener does not run (it publishes on its own).
+        // Publish only after the mode was applied, only where
+        // PowerModeListener does not run (it publishes on its own), and only
+        // when the mode actually changed: the EC can re-emit the current mode.
         var mi = await Compatibility.GetMachineInformationAsync().ConfigureAwait(false);
-        if (!Compatibility.IsLegion(mi.LegionSeries))
+        if (!Compatibility.IsLegion(mi.LegionSeries) && _lastPublishedState != powerModeState)
+        {
+            _lastPublishedState = powerModeState;
             PowerModeNotificationPublisher.Publish(powerModeState);
+        }
     }
 
     public void SuppressNext()
