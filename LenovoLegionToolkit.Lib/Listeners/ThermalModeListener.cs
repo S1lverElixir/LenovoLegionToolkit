@@ -18,6 +18,7 @@ public class ThermalModeListener(
     }
 
     private readonly ThreadSafeCounter _suppressCounter = new();
+    private readonly SemaphoreSlim _changeLock = new(1, 1);
     private int _lastPowerModeState = -1;
 
     protected override ThermalModeState GetValue(int value)
@@ -37,6 +38,21 @@ public class ThermalModeListener(
     protected override ChangedEventArgs GetEventArgs(ThermalModeState value) => new(value);
 
     protected override async Task OnChangedAsync(ThermalModeState state)
+    {
+        // The WMI handler is async void, so overlapping events must not
+        // interleave: the de-duplication below depends on arrival order.
+        await _changeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await ProcessChangedAsync(state).ConfigureAwait(false);
+        }
+        finally
+        {
+            _changeLock.Release();
+        }
+    }
+
+    private async Task ProcessChangedAsync(ThermalModeState state)
     {
         Log.Instance.Trace($"ThermalModeListener.OnChangedAsync: state={state}");
 
