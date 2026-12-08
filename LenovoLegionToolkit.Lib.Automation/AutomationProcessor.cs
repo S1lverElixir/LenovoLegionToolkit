@@ -159,10 +159,11 @@ public class AutomationProcessor(
             {
                 // A newer source was published while we waited. Keep it, and
                 // still run the manual action instead of silently dropping
-                // what the user asked for. Use the newer token so a later
-                // event can still interrupt this run.
+                // what the user asked for. Adopt the newer token so a later
+                // event can still interrupt this run, unless it is already
+                // cancelled.
                 var currentCts = Volatile.Read(ref _cts);
-                ct = currentCts?.Token ?? runCts.Token;
+                ct = currentCts is { IsCancellationRequested: false } ? currentCts.Token : runCts.Token;
                 Log.Instance.Trace($"A newer run source is active, manual run will not publish its own.");
             }
 
@@ -186,7 +187,14 @@ public class AutomationProcessor(
                     _stepDepth.Value--;
                 }
 
-                Log.Instance.Trace($"Pipeline run finished successfully.");
+                if (ct.IsCancellationRequested)
+                    Log.Instance.Trace($"Pipeline run interrupted.");
+                else
+                    Log.Instance.Trace($"Pipeline run finished successfully.");
+            }
+            catch (Exception ex) when (ct.IsCancellationRequested)
+            {
+                Log.Instance.Trace($"Pipeline run interrupted.", ex);
             }
             catch (Exception ex)
             {
@@ -218,6 +226,12 @@ public class AutomationProcessor(
     {
         Log.Instance.Trace($"Run pending...");
 
+        if (!IsEnabled)
+        {
+            Log.Instance.Trace($"Not enabled. Skipping run.");
+            return;
+        }
+
         // Cancel the active run before waiting for the lock, so an event can
         // interrupt a stuck pipeline. Publish a fresh source for this run
         // before waiting as well: later events must be able to cancel a run
@@ -246,6 +260,7 @@ public class AutomationProcessor(
                 return;
 
             var runCts = pendingCts;
+            CancellationToken ct;
 
             if (runCts is not null)
             {
@@ -257,21 +272,31 @@ public class AutomationProcessor(
                     await CancelAsync(runCts).ConfigureAwait(false);
                     return;
                 }
+
+                ct = runCts.Token;
             }
             else
             {
                 runCts = new CancellationTokenSource();
+                ct = runCts.Token;
+
                 if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
                 {
                     // A newer external source appeared while an internal event
                     // waited for the lock. Run anyway, but do not overwrite it.
+                    // Adopt the newer token so later events can interrupt this
+                    // run too, unless it is already cancelled.
+                    var currentCts = Volatile.Read(ref _cts);
+                    ct = currentCts is { IsCancellationRequested: false } ? currentCts.Token : runCts.Token;
                     Log.Instance.Trace($"A newer run source is active, internal event will not publish its own.");
                 }
             }
 
-            var ct = runCts.Token;
             if (ct.IsCancellationRequested)
+            {
+                Log.Instance.Trace($"Run already cancelled.");
                 return;
+            }
 
             List<AutomationPipeline> pipelines;
             using (await _ioLock.LockAsync().ConfigureAwait(false))
@@ -460,6 +485,12 @@ public class AutomationProcessor(
         catch (ObjectDisposedException)
         {
             // Already disposed by a concurrent path; nothing left to cancel.
+        }
+        catch (Exception ex)
+        {
+            // Cancellation callbacks registered by steps or extensions can
+            // throw. Do not let that escape an async void handler.
+            Log.Instance.Trace($"Cancellation failed.", ex);
         }
     }
 

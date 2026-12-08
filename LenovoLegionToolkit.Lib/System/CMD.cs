@@ -9,6 +9,7 @@ namespace LenovoLegionToolkit.Lib.System;
 
 public static class CMD
 {
+    private static readonly TimeSpan OutputDrainTimeout = TimeSpan.FromSeconds(5);
     public static async Task<(int, string)> RunAsync(string file,
         string arguments,
         bool createNoWindow = true,
@@ -48,7 +49,7 @@ public static class CMD
         }
 
         using var timeoutCts = timeout is { } t && t > TimeSpan.Zero
-            ? new CancellationTokenSource(t)
+            ? new CancellationTokenSource(ClampTimeout(t))
             : null;
         using var linkedCts = timeoutCts is null
             ? null
@@ -64,21 +65,17 @@ public static class CMD
         try
         {
             await cmd.WaitForExitAsync(ct).ConfigureAwait(false);
-            // A child process can inherit the redirected handles and keep the
-            // pipes open after the root process exits. Keep this wait bounded by
-            // the same timeout/cancellation token.
-            await Task.WhenAll(outputTask, errorTask).WaitAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             var rootExited = cmd.HasExited;
 
-            TryKill(cmd);
+            var killed = TryKill(cmd);
             await DrainAsync(outputTask, errorTask).ConfigureAwait(false);
 
             if (timeoutCts?.IsCancellationRequested == true && !token.IsCancellationRequested)
             {
-                Log.Instance.Trace($"Timed out, process killed. [file={file}, argument={arguments}, timeout={timeout}]");
+                Log.Instance.Trace($"Timed out. [file={file}, argument={arguments}, timeout={timeout}, killed={killed}, rootExited={rootExited}]");
 
                 var message = rootExited
                     ? $"Process exited, but redirected output did not close within {timeout}. [file={file}]"
@@ -89,36 +86,81 @@ public static class CMD
             throw;
         }
 
+        // A child process can inherit the redirected handles and keep the pipes
+        // open after the root process exits. Always bound this drain: without a
+        // timeout or cancellation it would otherwise block forever.
+        var outputClosed = true;
+        using (var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            drainCts.CancelAfter(OutputDrainTimeout);
+
+            try
+            {
+                await Task.WhenAll(outputTask, errorTask).WaitAsync(drainCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                outputClosed = false;
+                Log.Instance.Trace($"Output did not close after process exit, abandoning. [file={file}, argument={arguments}]");
+            }
+            catch (OperationCanceledException)
+            {
+                TryKill(cmd);
+                throw;
+            }
+        }
+
         var exitCode = cmd.ExitCode;
-        var output = await outputTask.ConfigureAwait(false);
-        var error = await errorTask.ConfigureAwait(false);
+        var output = outputClosed ? await outputTask.ConfigureAwait(false) : string.Empty;
+        var error = outputClosed ? await errorTask.ConfigureAwait(false) : string.Empty;
 
         if (!string.IsNullOrWhiteSpace(error))
-            Log.Instance.Trace($"Process wrote to stderr. [file={file}, argument={arguments}, error={error.TrimEnd()}]");
+            Log.Instance.Trace($"Process wrote to stderr. [file={file}, argument={arguments}, error={Truncate(error)}]");
 
         Log.Instance.Trace($"Ran [file={file}, argument={arguments}, createNoWindow={createNoWindow}, waitForExit={waitForExit}, exitCode={exitCode} output={output}]");
 
         return (exitCode, output);
     }
 
-    private static void TryKill(Process process)
+    private static TimeSpan ClampTimeout(TimeSpan timeout)
+    {
+        // CancellationTokenSource(TimeSpan) rejects values above int.MaxValue ms.
+        const double maxMilliseconds = int.MaxValue - 1;
+        return timeout.TotalMilliseconds <= maxMilliseconds
+            ? timeout
+            : TimeSpan.FromMilliseconds(maxMilliseconds);
+    }
+
+    private static bool TryKill(Process process)
     {
         try
         {
-            // Kill the whole tree while the root is still alive. If the root
-            // already exited, this throws and the inherited pipe handles are
-            // released when the Process object is disposed at the end of
-            // RunAsync, which makes the child's writes fail.
+            // Best effort. The tree kill can fail once the root process has
+            // exited; inherited pipe handles are then released when the
+            // Process object is disposed at the end of RunAsync.
             process.Kill(entireProcessTree: true);
+            return true;
         }
         catch (InvalidOperationException)
         {
             // The process exited before we could kill the tree.
+            return false;
         }
         catch (Exception ex)
         {
             Log.Instance.Trace($"Failed to kill process.", ex);
+            return false;
         }
+    }
+
+    private static string Truncate(string value)
+    {
+        const int maxLength = 500;
+
+        var trimmed = value.TrimEnd();
+        return trimmed.Length <= maxLength
+            ? trimmed
+            : string.Concat(trimmed.AsSpan(0, maxLength), $"... ({trimmed.Length} chars)");
     }
 
     private static async Task DrainAsync(params Task<string>[] tasks)

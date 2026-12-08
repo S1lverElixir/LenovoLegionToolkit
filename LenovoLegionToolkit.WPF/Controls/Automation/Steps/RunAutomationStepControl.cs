@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -50,7 +51,7 @@ public class RunAutomationStepControl : AbstractAutomationStepControl<RunAutomat
         ClearButtonEnabled = false,
         MaxDecimalPlaces = 0,
         Minimum = 0,
-        Maximum = 3600,
+        Maximum = int.MaxValue,
         SmallChange = 10,
         LargeChange = 60,
         ToolTip = Resource.RunAutomationStepControl_Timeout_Description,
@@ -103,7 +104,10 @@ public class RunAutomationStepControl : AbstractAutomationStepControl<RunAutomat
 
     public override IAutomationStep CreateAutomationStep()
     {
-        var timeoutSeconds = (int?)_timeoutSeconds.Value;
+        // A timeout only applies when the process is awaited.
+        int? timeoutSeconds = _checkBoxProcessWaitUntilFinished.IsChecked == true
+            ? (int)Math.Round(_timeoutSeconds.Value ?? 0)
+            : null;
         if (timeoutSeconds <= 0)
             timeoutSeconds = null;
 
@@ -163,7 +167,7 @@ public class RunAutomationStepControl : AbstractAutomationStepControl<RunAutomat
         };
         _timeoutSeconds.ValueChanged += (_, _) =>
         {
-            if (((int?)_timeoutSeconds.Value ?? 0) != (AutomationStep.TimeoutSeconds ?? 0))
+            if ((int)Math.Round(_timeoutSeconds.Value ?? 0) != (AutomationStep.TimeoutSeconds ?? 0))
                 RaiseChanged();
         };
 
