@@ -54,20 +54,26 @@ public partial class DashboardPage
             sensorControl = null;
         }
 
-        if (!_settings.Store.EnableHardwareSensors)
-            return;
+        if (_settings.Store.UseNewSensorDashboard)
+        {
+            // The V2 dashboard only works with hardware sensors enabled.
+            // The legacy dashboard keeps working without PawnIO, so it is
+            // not gated on the setting.
+            if (!_settings.Store.EnableHardwareSensors)
+                return;
 
-        if (!_settings.Store.UseNewSensorDashboard)
-        {
-            sensorControl = new SensorsControl();
-        }
-        else if (PawnIOHelper.GetPawnIOState() == PawnIOState.Installed)
-        {
-            sensorControl = new SensorsControlV2();
+            if (PawnIOHelper.GetPawnIOState() == PawnIOState.Installed)
+            {
+                sensorControl = new SensorsControlV2();
+            }
+            else
+            {
+                PawnIOHelper.ShowPawnIONotify();
+                sensorControl = new SensorsControl();
+            }
         }
         else
         {
-            PawnIOHelper.ShowPawnIONotify();
             sensorControl = new SensorsControl();
         }
 
