@@ -154,15 +154,17 @@ public class AutomationProcessor(
             Log.Instance.Trace($"Pipeline run starting...");
 
             var runCts = new CancellationTokenSource();
+            var ct = runCts.Token;
             if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
             {
                 // A newer source was published while we waited. Keep it, and
-                // still run the manual action with our own token instead of
-                // silently dropping what the user asked for.
+                // still run the manual action instead of silently dropping
+                // what the user asked for. Use the newer token so a later
+                // event can still interrupt this run.
+                var currentCts = Volatile.Read(ref _cts);
+                ct = currentCts?.Token ?? runCts.Token;
                 Log.Instance.Trace($"A newer run source is active, manual run will not publish its own.");
             }
-
-            var ct = runCts.Token;
 
             try
             {
