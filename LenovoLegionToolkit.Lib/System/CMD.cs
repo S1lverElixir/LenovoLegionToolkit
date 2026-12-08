@@ -89,7 +89,6 @@ public static class CMD
         // A child process can inherit the redirected handles and keep the pipes
         // open after the root process exits. Always bound this drain: without a
         // timeout or cancellation it would otherwise block forever.
-        var outputClosed = true;
         using (var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             drainCts.CancelAfter(OutputDrainTimeout);
@@ -100,7 +99,6 @@ public static class CMD
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                outputClosed = false;
                 Log.Instance.Trace($"Output did not close after process exit, abandoning. [file={file}, argument={arguments}]");
             }
             catch (OperationCanceledException)
@@ -111,8 +109,10 @@ public static class CMD
         }
 
         var exitCode = cmd.ExitCode;
-        var output = outputClosed ? await outputTask.ConfigureAwait(false) : string.Empty;
-        var error = outputClosed ? await errorTask.ConfigureAwait(false) : string.Empty;
+        // Keep whatever each stream managed to capture: one stuck stream must
+        // not discard the other one's output.
+        var output = outputTask.IsCompletedSuccessfully ? await outputTask.ConfigureAwait(false) : string.Empty;
+        var error = errorTask.IsCompletedSuccessfully ? await errorTask.ConfigureAwait(false) : string.Empty;
 
         if (!string.IsNullOrWhiteSpace(error))
             Log.Instance.Trace($"Process wrote to stderr. [file={file}, argument={arguments}, error={Truncate(error)}]");

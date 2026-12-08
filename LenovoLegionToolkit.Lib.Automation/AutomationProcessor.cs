@@ -159,11 +159,8 @@ public class AutomationProcessor(
             {
                 // A newer source was published while we waited. Keep it, and
                 // still run the manual action instead of silently dropping
-                // what the user asked for. Adopt the newer token so a later
-                // event can still interrupt this run, unless it is already
-                // cancelled.
-                var currentCts = Volatile.Read(ref _cts);
-                ct = currentCts is { IsCancellationRequested: false } ? currentCts.Token : runCts.Token;
+                // what the user asked for.
+                ct = PublishOrAdopt(runCts);
                 Log.Instance.Trace($"A newer run source is active, manual run will not publish its own.");
             }
 
@@ -283,11 +280,9 @@ public class AutomationProcessor(
                 if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
                 {
                     // A newer external source appeared while an internal event
-                    // waited for the lock. Run anyway, but do not overwrite it.
-                    // Adopt the newer token so later events can interrupt this
-                    // run too, unless it is already cancelled.
-                    var currentCts = Volatile.Read(ref _cts);
-                    ct = currentCts is { IsCancellationRequested: false } ? currentCts.Token : runCts.Token;
+                    // waited for the lock. Do not overwrite it; run on a
+                    // published token so this run stays interruptible too.
+                    ct = PublishOrAdopt(runCts);
                     Log.Instance.Trace($"A newer run source is active, internal event will not publish its own.");
                 }
             }
@@ -473,6 +468,25 @@ public class AutomationProcessor(
         {
             Log.Instance.Trace($"Trigger evaluation failed for event {e}... [type={e.GetType().Name}, trigger={trigger}]", ex);
             return false;
+        }
+    }
+
+    private CancellationToken PublishOrAdopt(CancellationTokenSource runCts)
+    {
+        while (true)
+        {
+            var currentCts = Volatile.Read(ref _cts);
+            if (currentCts is null || currentCts.IsCancellationRequested)
+            {
+                // No live source to adopt: publish ours instead so this run
+                // can be cancelled by later events.
+                if (Interlocked.CompareExchange(ref _cts, runCts, currentCts) == currentCts)
+                    return runCts.Token;
+            }
+            else
+            {
+                return currentCts.Token;
+            }
         }
     }
 
