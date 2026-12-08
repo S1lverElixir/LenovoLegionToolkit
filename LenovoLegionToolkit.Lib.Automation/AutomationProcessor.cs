@@ -142,15 +142,24 @@ public class AutomationProcessor(
 
         // Cancel before acquiring the lock, otherwise a stuck pipeline
         // would block this call forever and could never be interrupted.
-        if (_cts is not null && _stepDepth.Value == 0)
-            await _cts.CancelAsync().ConfigureAwait(false);
+        var previousCts = Volatile.Read(ref _cts);
+        if (previousCts is not null && _stepDepth.Value == 0)
+            await previousCts.CancelAsync().ConfigureAwait(false);
 
         using (await _runLock.LockAsync().ConfigureAwait(false))
         {
             Log.Instance.Trace($"Pipeline run starting...");
 
-            _cts = new CancellationTokenSource();
-            var ct = _cts.Token;
+            var runCts = new CancellationTokenSource();
+            if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
+            {
+                // A newer event already published its own source; do not
+                // overwrite it.
+                runCts.Dispose();
+                return;
+            }
+
+            var ct = runCts.Token;
 
             try
             {
@@ -210,14 +219,18 @@ public class AutomationProcessor(
         // that is still queued behind the lock.
         var isExternalEvent = _stepDepth.Value == 0;
         CancellationTokenSource? pendingCts = null;
+        CancellationTokenSource? previousCts = null;
         if (isExternalEvent)
         {
             pendingCts = new CancellationTokenSource();
-            var previousCts = _cts;
-            _cts = pendingCts;
+            previousCts = Interlocked.Exchange(ref _cts, pendingCts);
 
             if (previousCts is not null)
                 await previousCts.CancelAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            previousCts = Volatile.Read(ref _cts);
         }
 
         using (await _runLock.LockAsync().ConfigureAwait(false))
@@ -225,11 +238,40 @@ public class AutomationProcessor(
             Log.Instance.Trace($"Run starting...");
 
             if (!IsEnabled)
+            {
+                if (pendingCts is not null)
+                {
+                    await pendingCts.CancelAsync().ConfigureAwait(false);
+                    pendingCts.Dispose();
+                }
+
                 return;
+            }
 
             var runCts = pendingCts ?? new CancellationTokenSource();
-            _cts = runCts;
+
+            if (pendingCts is not null)
+            {
+                // A later external event may have published a newer source
+                // while this one was queued. In that case this run is stale.
+                if (!ReferenceEquals(Volatile.Read(ref _cts), pendingCts))
+                {
+                    await pendingCts.CancelAsync().ConfigureAwait(false);
+                    pendingCts.Dispose();
+                    return;
+                }
+            }
+            else if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
+            {
+                // A newer external source appeared while an internal event
+                // waited for the lock; let that newer run win.
+                runCts.Dispose();
+                return;
+            }
+
             var ct = runCts.Token;
+            if (ct.IsCancellationRequested)
+                return;
 
             List<AutomationPipeline> pipelines;
             using (await _ioLock.LockAsync().ConfigureAwait(false))
