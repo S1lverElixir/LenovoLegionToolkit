@@ -37,7 +37,10 @@ public class AutomationProcessor(
     private CancellationTokenSource? _cts;
 
     // Events raised synchronously by a step (for example a God Mode preset
-    // change) must not cancel the pipeline that produced them.
+    // change) must not cancel the pipeline that produced them. This relies on
+    // ExecutionContext flow: a long-lived loop started from a step must use
+    // ExecutionContext.SuppressFlow() (see GPUController.StartAsync), otherwise
+    // its later events would inherit the step depth and skip cancellation.
     private readonly AsyncLocal<int> _stepDepth = new();
 
     public bool IsEnabled => settings.Store.IsEnabled;
@@ -144,7 +147,7 @@ public class AutomationProcessor(
         // would block this call forever and could never be interrupted.
         var previousCts = Volatile.Read(ref _cts);
         if (previousCts is not null && _stepDepth.Value == 0)
-            await previousCts.CancelAsync().ConfigureAwait(false);
+            await CancelAsync(previousCts).ConfigureAwait(false);
 
         using (await _runLock.LockAsync().ConfigureAwait(false))
         {
@@ -153,10 +156,10 @@ public class AutomationProcessor(
             var runCts = new CancellationTokenSource();
             if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
             {
-                // A newer event already published its own source; do not
-                // overwrite it.
-                runCts.Dispose();
-                return;
+                // A newer source was published while we waited. Keep it, and
+                // still run the manual action with our own token instead of
+                // silently dropping what the user asked for.
+                Log.Instance.Trace($"A newer run source is active, manual run will not publish its own.");
             }
 
             var ct = runCts.Token;
@@ -226,7 +229,7 @@ public class AutomationProcessor(
             previousCts = Interlocked.Exchange(ref _cts, pendingCts);
 
             if (previousCts is not null)
-                await previousCts.CancelAsync().ConfigureAwait(false);
+                await CancelAsync(previousCts).ConfigureAwait(false);
         }
         else
         {
@@ -238,35 +241,30 @@ public class AutomationProcessor(
             Log.Instance.Trace($"Run starting...");
 
             if (!IsEnabled)
-            {
-                if (pendingCts is not null)
-                {
-                    await pendingCts.CancelAsync().ConfigureAwait(false);
-                    pendingCts.Dispose();
-                }
-
                 return;
-            }
 
-            var runCts = pendingCts ?? new CancellationTokenSource();
+            var runCts = pendingCts;
 
-            if (pendingCts is not null)
+            if (runCts is not null)
             {
                 // A later external event may have published a newer source
                 // while this one was queued. In that case this run is stale.
-                if (!ReferenceEquals(Volatile.Read(ref _cts), pendingCts))
+                if (!ReferenceEquals(Volatile.Read(ref _cts), runCts))
                 {
-                    await pendingCts.CancelAsync().ConfigureAwait(false);
-                    pendingCts.Dispose();
+                    Log.Instance.Trace($"Run superseded while queued.");
+                    await CancelAsync(runCts).ConfigureAwait(false);
                     return;
                 }
             }
-            else if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
+            else
             {
-                // A newer external source appeared while an internal event
-                // waited for the lock; let that newer run win.
-                runCts.Dispose();
-                return;
+                runCts = new CancellationTokenSource();
+                if (Interlocked.CompareExchange(ref _cts, runCts, previousCts) != previousCts)
+                {
+                    // A newer external source appeared while an internal event
+                    // waited for the lock. Run anyway, but do not overwrite it.
+                    Log.Instance.Trace($"A newer run source is active, internal event will not publish its own.");
+                }
             }
 
             var ct = runCts.Token;
@@ -448,6 +446,18 @@ public class AutomationProcessor(
         {
             Log.Instance.Trace($"Trigger evaluation failed for event {e}... [type={e.GetType().Name}, trigger={trigger}]", ex);
             return false;
+        }
+    }
+
+    private static async Task CancelAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await cts.CancelAsync().ConfigureAwait(false);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already disposed by a concurrent path; nothing left to cancel.
         }
     }
 

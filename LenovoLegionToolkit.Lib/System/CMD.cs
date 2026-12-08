@@ -105,8 +105,10 @@ public static class CMD
     {
         try
         {
-            // Even if the root process already exited, try to tear down any
-            // children that may still be holding the redirected pipes.
+            // Kill the whole tree while the root is still alive. If the root
+            // already exited, this throws and the inherited pipe handles are
+            // released when the Process object is disposed at the end of
+            // RunAsync, which makes the child's writes fail.
             process.Kill(entireProcessTree: true);
         }
         catch (InvalidOperationException)
